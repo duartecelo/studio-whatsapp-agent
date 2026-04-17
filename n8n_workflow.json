@@ -1,0 +1,593 @@
+{
+  "name": "Pilates Bot — WhatsApp Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "evolution",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "01 · Webhook Evolution",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 400],
+      "webhookId": "evolution-pilates-webhook"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "ok",
+        "options": {}
+      },
+      "id": "node-respond-ok",
+      "name": "02 · Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [460, 240]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Filtra eventos que não são mensagens recebidas\nconst body = $input.item.json;\nconst event = body?.event || body?.type;\nconst remoteJid = body?.data?.key?.remoteJid || body?.remoteJid;\nconst fromMe    = body?.data?.key?.fromMe ?? body?.fromMe ?? false;\n\n// Ignora mensagens enviadas pelo bot, grupos e eventos de status\nif (fromMe) return [];\nif (!remoteJid) return [];\nif (remoteJid.includes('@g.us')) return []; // grupo\nif (event && !['messages.upsert','message'].includes(event)) return [];\n\nreturn [$input.item];"
+      },
+      "id": "node-filter-messages",
+      "name": "03 · Filtrar Mensagens Válidas",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Enriquece o contexto buscando sessão no Redis\n// O n8n self-hosted tem ioredis disponível no ambiente Node.js\nconst Redis = require('ioredis');\nconst client = new Redis(process.env.REDIS_URL, { lazyConnect: true, connectTimeout: 3000, maxRetriesPerRequest: 1 });\n\nconst body = $input.item.json;\nconst remoteJid = body?.data?.key?.remoteJid || body?.remoteJid;\nconst msgText   = body?.data?.message?.conversation\n               || body?.data?.message?.extendedTextMessage?.text\n               || '';\nconst msgType   = body?.data?.messageType || 'conversation';\n\nconst sessionKey = `session:${remoteJid}`;\n\ntry {\n  await client.connect().catch(() => {});\n\n  let session = await client.get(sessionKey);\n  if (session) {\n    session = JSON.parse(session);\n  } else {\n    session = {\n      remoteJid,\n      tipo: 'NOVO',\n      fallback_count: 0,\n      is_human_takeover: false,\n      historico: [],\n      dados_coleta: {}\n    };\n  }\n\n  // Adiciona mensagem atual ao histórico (últimas 10)\n  session.historico.push({ role: 'user', content: msgText, ts: Date.now() });\n  if (session.historico.length > 10) session.historico = session.historico.slice(-10);\n\n  return [{\n    json: {\n      ...body,\n      _ctx: {\n        remoteJid,\n        msgText,\n        msgType,\n        session\n      }\n    }\n  }];\n} catch (err) {\n  // Redis indisponível — cria sessão vazia para não bloquear\n  return [{\n    json: {\n      ...body,\n      _ctx: {\n        remoteJid,\n        msgText,\n        msgType,\n        session: { remoteJid, tipo: 'NOVO', fallback_count: 0, is_human_takeover: false, historico: [], dados_coleta: {} }\n      }\n    }\n  }];\n} finally {\n  client.disconnect(false);\n}"
+      },
+      "id": "node-enrich-context",
+      "name": "04 · Enrich Context (Redis)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._ctx.session.is_human_takeover }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-check-human-takeover",
+      "name": "05 · Human Takeover?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [900, 400]
+    },
+    {
+      "parameters": {
+        "url": "={{ process.env.EVOLUTION_URL }}/message/sendText/{{ process.env.EVOLUTION_INSTANCE }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ process.env.EVOLUTION_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "number", "value": "={{ $json._ctx.remoteJid }}" },
+            { "name": "text", "value": "Sua conversa está em atendimento humano. A responsável retornará em breve. 🙏" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-forward-human",
+      "name": "06a · Encaminhar para Humano",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1120, 240]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Detecta tipo de mídia: texto, imagem ou documento (PDF)\nconst msg = $input.item.json?.data?.message || {};\nconst msgType = $input.item.json?.data?.messageType || '';\n\nlet tipo = 'texto';\nlet mediaBase64 = null;\nlet mediaMimetype = null;\n\nif (msgType === 'imageMessage' || msg.imageMessage) {\n  tipo = 'imagem';\n  mediaMimetype = msg.imageMessage?.mimetype || 'image/jpeg';\n} else if (msgType === 'documentMessage' || msg.documentMessage) {\n  tipo = 'documento';\n  mediaMimetype = msg.documentMessage?.mimetype || 'application/pdf';\n} else if (msgType === 'audioMessage' || msg.audioMessage) {\n  tipo = 'audio';\n}\n\nreturn [{\n  json: {\n    ...$input.item.json,\n    _media: { tipo, mediaMimetype }\n  }\n}];"
+      },
+      "id": "node-detect-media",
+      "name": "06b · Detectar Tipo de Mídia",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json._media.tipo }}",
+              "operation": "notEqual",
+              "value2": "texto"
+            }
+          ]
+        }
+      },
+      "id": "node-is-media",
+      "name": "07 · É Mídia?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1340, 400]
+    },
+    {
+      "parameters": {
+        "url": "={{ process.env.EVOLUTION_URL }}/chat/getBase64FromMediaMessage/{{ process.env.EVOLUTION_INSTANCE }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ process.env.EVOLUTION_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"key\": {{ JSON.stringify($json.data.key) }} }",
+        "options": {}
+      },
+      "id": "node-get-media-base64",
+      "name": "08a · Baixar Mídia (Base64)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1560, 280]
+    },
+    {
+      "parameters": {
+        "url": "={{ process.env.MINIO_ENDPOINT }}/pilates/comprovantes/{{ $json._ctx.remoteJid.replace('@s.whatsapp.net','') }}/{{ new Date().toISOString().replace(/[:.]/g,'-') }}.{{ $json._media.mediaMimetype?.split('/')[1] || 'jpg' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "={{ $json._media.mediaMimetype || 'image/jpeg' }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "node-upload-minio",
+      "name": "08b · Upload MinIO",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1780, 280],
+      "notes": "Requer bucket 'pilates' criado e política de acesso público para leitura configurada no MinIO Console."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Rate limiting anti-spam via Redis\nconst Redis = require('ioredis');\nconst client = new Redis(process.env.REDIS_URL, { lazyConnect: true, connectTimeout: 3000, maxRetriesPerRequest: 1 });\n\nconst LIMITE_HORA = 20;\nconst LIMITE_DIA  = 80;\n\nconst jid  = $input.item.json._ctx.remoteJid;\nconst agora = new Date();\nconst keyHora = `rl:hora:${jid}:${agora.toISOString().slice(0,13)}`;\nconst keyDia  = `rl:dia:${jid}:${agora.toISOString().slice(0,10)}`;\n\ntry {\n  await client.connect().catch(() => {});\n  const pipe = client.pipeline();\n  pipe.incr(keyHora);\n  pipe.incr(keyDia);\n  const res = await pipe.exec();\n  const countHora = res[0][1];\n  const countDia  = res[1][1];\n  const ttl = client.pipeline();\n  if (countHora === 1) ttl.expire(keyHora, 3600);\n  if (countDia  === 1) ttl.expire(keyDia,  86400);\n  await ttl.exec();\n  const bloqueado = countHora > LIMITE_HORA || countDia > LIMITE_DIA;\n  return [{ json: { ...$input.item.json, _rateLimit: { bloqueado, countHora, countDia } } }];\n} catch (err) {\n  return [{ json: { ...$input.item.json, _rateLimit: { bloqueado: false, erro: err.message } } }];\n} finally {\n  client.disconnect(false);\n}"
+      },
+      "id": "node-rate-limit",
+      "name": "09 · Rate Limit Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 480]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._rateLimit.bloqueado }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-rate-blocked",
+      "name": "10 · Bloqueado por Rate Limit?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1780, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Monta o prompt para o Gemini com histórico e contexto de sessão\nconst systemPrompt = `IDENTIDADE E PERSONA\nVocê é \"Via\", assistente virtual do estúdio de Pilates e Funcional [NOME_ESTUDIO].\nVocê É uma inteligência artificial — nunca finja ser humano.\nTom de voz: acolhedor, objetivo, profissional. Máximo 2 emojis por mensagem.\n\nREGRAS ABSOLUTAS\n1. NUNCA inventa informações. Se não souber, diga \"não tenho essa informação\" e ofereça handoff.\n2. NUNCA agenda diretamente — apenas coleta interesse.\n3. NUNCA promete horários sem consultar agenda.\n4. NUNCA temas fora do escopo do estúdio.\n5. Repeti 3x sem resolução → HANDOFF imediato.\n\nCONHECIMENTO DO ESTÚDIO\nEndereço: [INSERIR ENDEREÇO COMPLETO]\nServiços: Pilates Solo, Pilates Aparelho, Funcional, Fisioterapia.\nPreços: [INSERIR TABELA DE PREÇOS]\nCancelamento: mínimo 4h de antecedência.\nNovos alunos: chegar 5 min antes. Sapatilha opcional.\n\nFORMATO DE SAÍDA OBRIGATÓRIO\nResponda em linguagem natural E inclua ao final:\n|||JSON_PAYLOAD|||\n{ \"intent\": \"...\", \"entities\": { \"data_aula\": null, \"modalidade\": null, \"cpf\": null, \"nome\": null }, \"resposta_usuario\": \"...\", \"requer_handoff\": false }\n|||END_PAYLOAD|||\n\nIntents válidos: saudacao | faq_preco | faq_endereco | faq_crianca | novo_agendamento | cancelamento_solicitado | cadastro_completo | handoff | outro\n\nHandoff se: termos humano/atendente/responsável/dona | fallback_count>=3 | pergunta médica específica | reclamação.`;\n\nconst ctx = $input.item.json._ctx;\nconst historico = ctx.session.historico || [];\nconst fallbackCount = ctx.session.fallback_count || 0;\n\n// Monta array de mensagens para o Gemini\nconst messages = [\n  ...historico.slice(0, -1).map(h => ({ role: h.role, parts: [{ text: h.content }] }))\n];\n\n// Injeta a mensagem atual com contexto de sessão\nconst userMsgComCtx = `[CONTEXTO DO SISTEMA: fallback_count=${fallbackCount}, tipo_sessao=${ctx.session.tipo}]\\n\\nMensagem do usuário: ${ctx.msgText}`;\nmessages.push({ role: 'user', parts: [{ text: userMsgComCtx }] });\n\nreturn [{\n  json: {\n    ...$input.item.json,\n    _gemini: { systemPrompt, messages }\n  }\n}];"
+      },
+      "id": "node-build-gemini-prompt",
+      "name": "11 · Montar Prompt Gemini",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2000, 480]
+    },
+    {
+      "parameters": {
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={{ process.env.GEMINI_API_KEY }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"system_instruction\": { \"parts\": [{ \"text\": {{ JSON.stringify($json._gemini.systemPrompt) }} }] },\n  \"contents\": {{ JSON.stringify($json._gemini.messages) }},\n  \"generationConfig\": {\n    \"temperature\": 0.4,\n    \"maxOutputTokens\": 1024\n  }\n}",
+        "options": {}
+      },
+      "id": "node-gemini-api",
+      "name": "12 · Gemini 1.5 Flash API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2220, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extrai resposta do Gemini e faz parse do JSON_PAYLOAD\nconst geminiResponse = $input.item.json;\nconst fullText = geminiResponse?.candidates?.[0]?.content?.parts?.[0]?.text || '';\n\nconst payloadMatch = fullText.match(/\\|\\|\\|JSON_PAYLOAD\\|\\|\\|([\\s\\S]*?)\\|\\|\\|END_PAYLOAD\\|\\|\\|/);\nlet payload = { intent: 'outro', entities: {}, resposta_usuario: '', requer_handoff: false };\n\nif (payloadMatch) {\n  try {\n    payload = JSON.parse(payloadMatch[1].trim());\n  } catch (e) {\n    payload.resposta_usuario = fullText.split('|||JSON_PAYLOAD|||')[0].trim();\n  }\n} else {\n  payload.resposta_usuario = fullText.trim();\n}\n\n// Garante resposta_usuario não vazia\nif (!payload.resposta_usuario) {\n  payload.resposta_usuario = fullText.split('|||JSON_PAYLOAD|||')[0].trim() || 'Desculpe, não entendi. Poderia repetir?';\n}\n\nconst prevData = $('11 · Montar Prompt Gemini').first().json;\n\nreturn [{\n  json: {\n    ...prevData,\n    _parsed: payload\n  }\n}];"
+      },
+      "id": "node-parse-payload",
+      "name": "13 · Parse JSON_PAYLOAD",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2440, 480]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "rules": [
+            {
+              "value": "cancelamento_solicitado",
+              "output": 0
+            },
+            {
+              "value": "cadastro_completo",
+              "output": 1
+            },
+            {
+              "value": "novo_agendamento",
+              "output": 2
+            },
+            {
+              "value": "handoff",
+              "output": 3
+            },
+            {
+              "value": "faq_preco",
+              "output": 4
+            },
+            {
+              "value": "faq_endereco",
+              "output": 4
+            },
+            {
+              "value": "faq_crianca",
+              "output": 4
+            },
+            {
+              "value": "saudacao",
+              "output": 4
+            }
+          ]
+        },
+        "fallbackOutput": 5,
+        "options": {}
+      },
+      "id": "node-intent-router",
+      "name": "14 · Intent Router",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 2,
+      "position": [2660, 480],
+      "expression": "={{ $json._parsed.intent }}"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Verifica regra das 4 horas de antecedência\nconst ANTECEDENCIA_MS = 4 * 60 * 60 * 1000;\nconst dataAulaISO = $input.item.json._parsed?.entities?.data_aula;\n\nif (!dataAulaISO) {\n  return [{ json: { ...$input.item.json, _cancelCheck: { valido: false, motivo: 'data_nao_extraida', mensagem: 'Qual a data e horário da aula que deseja cancelar? (ex: amanhã às 10h)' } } }];\n}\n\nconst agora = new Date();\nconst dataAula = new Date(dataAulaISO);\n\nif (isNaN(dataAula.getTime())) {\n  return [{ json: { ...$input.item.json, _cancelCheck: { valido: false, motivo: 'data_invalida', mensagem: 'Não reconheci o formato da data. Poderia informar no formato DD/MM/AAAA HH:MM?' } } }];\n}\n\nif (dataAula < agora) {\n  return [{ json: { ...$input.item.json, _cancelCheck: { valido: false, motivo: 'aula_passado', mensagem: 'Esta aula já ocorreu. Posso ajudar com outra coisa?' } } }];\n}\n\nconst diff = dataAula - agora;\nconst horas = diff / 1000 / 60 / 60;\n\nif (diff < ANTECEDENCIA_MS) {\n  return [{ json: { ...$input.item.json, _cancelCheck: { valido: false, motivo: 'antecedencia_insuficiente', horas_restantes: parseFloat(horas.toFixed(1)), mensagem: `Infelizmente não é possível cancelar — faltam apenas ${horas.toFixed(1)}h para a aula. Nossa política exige mínimo de 4 horas de antecedência. A aula será contabilizada. Alguma dúvida? 🙏` } } }];\n}\n\nreturn [{ json: { ...$input.item.json, _cancelCheck: { valido: true, motivo: 'ok', horas_antecedencia: parseFloat(horas.toFixed(1)), dataAula: dataAula.toISOString() } } }];"
+      },
+      "id": "node-check-4h",
+      "name": "15a · Check 4h Cancelamento",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2880, 280]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "cancelamentos",
+        "columns": "whatsapp_id,data_aula,solicitado_em,permitido,motivo_bloqueio,horas_restantes,status",
+        "additionalFields": {}
+      },
+      "id": "node-pg-cancelamento",
+      "name": "15b · Postgres: INSERT cancelamento",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [3100, 280],
+      "credentials": {
+        "postgres": {
+          "id": "pg-pilates-cred",
+          "name": "Postgres Pilates Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "clientes",
+        "columns": "whatsapp_id,nome_completo,cpf,data_nascimento,telefone,plano_escolhido,anamnese,comprovante_url",
+        "additionalFields": {
+          "onConflict": "DO UPDATE SET nome_completo=EXCLUDED.nome_completo, atualizado_em=NOW()"
+        }
+      },
+      "id": "node-pg-cadastro",
+      "name": "16a · Postgres: UPSERT cliente",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [2880, 420],
+      "credentials": {
+        "postgres": {
+          "id": "pg-pilates-cred",
+          "name": "Postgres Pilates Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "interesses_agendamento",
+        "columns": "whatsapp_id,nome_contato,modalidade,disponibilidade,status",
+        "additionalFields": {}
+      },
+      "id": "node-pg-interesse",
+      "name": "17a · Postgres: INSERT interesse",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [2880, 540],
+      "credentials": {
+        "postgres": {
+          "id": "pg-pilates-cred",
+          "name": "Postgres Pilates Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Notifica a dona via WhatsApp sobre novo interesse de agendamento\nconst parsed = $input.item.json._parsed;\nconst ctx    = $input.item.json._ctx;\nconst entities = parsed.entities || {};\n\nconst msg = `🔔 *Novo interesse de agendamento*\\n\\nContato: ${entities.nome || 'Não informado'}\\nWhatsApp: ${ctx.remoteJid}\\nModalidade: ${entities.modalidade || 'Não especificada'}\\nDisponibilidade informada: ${ctx.msgText || '—'}\\n\\nResponda diretamente ao número acima para confirmar a vaga.`;\n\nreturn [{ json: { ...$input.item.json, _notifMsg: msg } }];"
+      },
+      "id": "node-build-notif-agendamento",
+      "name": "17b · Montar Notif. Agendamento",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3100, 540]
+    },
+    {
+      "parameters": {
+        "url": "={{ process.env.EVOLUTION_URL }}/message/sendText/{{ process.env.EVOLUTION_INSTANCE }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ process.env.EVOLUTION_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"number\": \"{{ process.env.OWNER_WHATSAPP }}\", \"text\": {{ JSON.stringify($json._notifMsg || $json._parsed?.resposta_usuario) }} }",
+        "options": {}
+      },
+      "id": "node-notify-owner",
+      "name": "18 · Notificar Dona",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [3320, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Seta is_human_takeover no Redis\nconst Redis = require('ioredis');\nconst client = new Redis(process.env.REDIS_URL, { lazyConnect: true, connectTimeout: 3000, maxRetriesPerRequest: 1 });\n\nconst jid = $input.item.json._ctx.remoteJid;\nconst sessionKey = `session:${jid}`;\n\ntry {\n  await client.connect().catch(() => {});\n  let session = await client.get(sessionKey);\n  session = session ? JSON.parse(session) : {};\n  session.is_human_takeover = true;\n  await client.set(sessionKey, JSON.stringify(session), 'EX', 86400);\n} catch (e) {}\nfinally { client.disconnect(false); }\n\nreturn [$input.item];"
+      },
+      "id": "node-set-human-takeover",
+      "name": "19 · Set Human Takeover Redis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2880, 640]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Incrementa fallback_count no Redis\nconst Redis = require('ioredis');\nconst client = new Redis(process.env.REDIS_URL, { lazyConnect: true, connectTimeout: 3000, maxRetriesPerRequest: 1 });\n\nconst jid = $input.item.json._ctx.remoteJid;\nconst sessionKey = `session:${jid}`;\n\ntry {\n  await client.connect().catch(() => {});\n  let session = await client.get(sessionKey);\n  session = session ? JSON.parse(session) : {};\n  session.fallback_count = (session.fallback_count || 0) + 1;\n  await client.set(sessionKey, JSON.stringify(session), 'EX', 86400);\n\n  // Se atingiu 3, força handoff\n  if (session.fallback_count >= 3) {\n    session.is_human_takeover = true;\n    await client.set(sessionKey, JSON.stringify(session), 'EX', 86400);\n  }\n} catch (e) {}\nfinally { client.disconnect(false); }\n\nreturn [$input.item];"
+      },
+      "id": "node-increment-fallback",
+      "name": "20 · Incrementar Fallback Count",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2880, 760]
+    },
+    {
+      "parameters": {
+        "url": "={{ process.env.EVOLUTION_URL }}/message/sendText/{{ process.env.EVOLUTION_INSTANCE }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ process.env.EVOLUTION_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"number\": \"{{ $json._ctx.remoteJid }}\",\n  \"text\": {{ JSON.stringify(\n    $json._cancelCheck?.mensagem\n    || $json._parsed?.resposta_usuario\n    || 'Entendido! Em breve retornaremos. 😊'\n  ) }}\n}",
+        "options": {}
+      },
+      "id": "node-send-reply",
+      "name": "21 · Enviar Resposta WhatsApp",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [3540, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Atualiza sessão no Redis com histórico e estado\nconst Redis = require('ioredis');\nconst client = new Redis(process.env.REDIS_URL, { lazyConnect: true, connectTimeout: 3000, maxRetriesPerRequest: 1 });\n\nconst data = $('13 · Parse JSON_PAYLOAD').first().json;\nconst jid = data._ctx.remoteJid;\nconst parsed = data._parsed;\nconst sessionKey = `session:${jid}`;\n\ntry {\n  await client.connect().catch(() => {});\n  let session = data._ctx.session || {};\n\n  // Adiciona resposta do bot ao histórico\n  session.historico = session.historico || [];\n  session.historico.push({ role: 'model', content: parsed.resposta_usuario, ts: Date.now() });\n  if (session.historico.length > 10) session.historico = session.historico.slice(-10);\n\n  session.ultimo_intent = parsed.intent;\n  if (parsed.entities) {\n    session.dados_coleta = { ...(session.dados_coleta || {}), ...parsed.entities };\n  }\n\n  // Atualiza tipo de sessão conforme intent\n  if (session.tipo === 'NOVO' && parsed.intent !== 'outro' && parsed.intent !== 'saudacao') {\n    session.tipo = 'EM_ANDAMENTO';\n  }\n\n  await client.set(sessionKey, JSON.stringify(session), 'EX', 86400); // TTL 24h\n} catch (e) {}\nfinally { client.disconnect(false); }\n\nreturn [$input.item];"
+      },
+      "id": "node-update-redis-session",
+      "name": "22 · Update Redis Session",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3760, 480]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "logs_conversa",
+        "columns": "whatsapp_id,sessao_id,direcao,tipo_midia,conteudo,intent_detectado,payload_ia",
+        "additionalFields": {}
+      },
+      "id": "node-pg-log-entrada",
+      "name": "23 · Log Conversa (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [3980, 480],
+      "credentials": {
+        "postgres": {
+          "id": "pg-pilates-cred",
+          "name": "Postgres Pilates Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "01 · Webhook Evolution": {
+      "main": [
+        [
+          { "node": "02 · Respond 200 OK", "type": "main", "index": 0 },
+          { "node": "03 · Filtrar Mensagens Válidas", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "03 · Filtrar Mensagens Válidas": {
+      "main": [
+        [{ "node": "04 · Enrich Context (Redis)", "type": "main", "index": 0 }]
+      ]
+    },
+    "04 · Enrich Context (Redis)": {
+      "main": [
+        [{ "node": "05 · Human Takeover?", "type": "main", "index": 0 }]
+      ]
+    },
+    "05 · Human Takeover?": {
+      "main": [
+        [{ "node": "06a · Encaminhar para Humano", "type": "main", "index": 0 }],
+        [{ "node": "06b · Detectar Tipo de Mídia", "type": "main", "index": 0 }]
+      ]
+    },
+    "06b · Detectar Tipo de Mídia": {
+      "main": [
+        [{ "node": "07 · É Mídia?", "type": "main", "index": 0 }]
+      ]
+    },
+    "07 · É Mídia?": {
+      "main": [
+        [{ "node": "08a · Baixar Mídia (Base64)", "type": "main", "index": 0 }],
+        [{ "node": "09 · Rate Limit Check", "type": "main", "index": 0 }]
+      ]
+    },
+    "08a · Baixar Mídia (Base64)": {
+      "main": [
+        [{ "node": "08b · Upload MinIO", "type": "main", "index": 0 }]
+      ]
+    },
+    "08b · Upload MinIO": {
+      "main": [
+        [{ "node": "09 · Rate Limit Check", "type": "main", "index": 0 }]
+      ]
+    },
+    "09 · Rate Limit Check": {
+      "main": [
+        [{ "node": "10 · Bloqueado por Rate Limit?", "type": "main", "index": 0 }]
+      ]
+    },
+    "10 · Bloqueado por Rate Limit?": {
+      "main": [
+        [],
+        [{ "node": "11 · Montar Prompt Gemini", "type": "main", "index": 0 }]
+      ]
+    },
+    "11 · Montar Prompt Gemini": {
+      "main": [
+        [{ "node": "12 · Gemini 1.5 Flash API", "type": "main", "index": 0 }]
+      ]
+    },
+    "12 · Gemini 1.5 Flash API": {
+      "main": [
+        [{ "node": "13 · Parse JSON_PAYLOAD", "type": "main", "index": 0 }]
+      ]
+    },
+    "13 · Parse JSON_PAYLOAD": {
+      "main": [
+        [{ "node": "14 · Intent Router", "type": "main", "index": 0 }]
+      ]
+    },
+    "14 · Intent Router": {
+      "main": [
+        [{ "node": "15a · Check 4h Cancelamento", "type": "main", "index": 0 }],
+        [{ "node": "16a · Postgres: UPSERT cliente", "type": "main", "index": 0 }],
+        [{ "node": "17a · Postgres: INSERT interesse", "type": "main", "index": 0 }],
+        [{ "node": "19 · Set Human Takeover Redis", "type": "main", "index": 0 }],
+        [{ "node": "21 · Enviar Resposta WhatsApp", "type": "main", "index": 0 }],
+        [{ "node": "20 · Incrementar Fallback Count", "type": "main", "index": 0 }]
+      ]
+    },
+    "15a · Check 4h Cancelamento": {
+      "main": [
+        [{ "node": "15b · Postgres: INSERT cancelamento", "type": "main", "index": 0 }]
+      ]
+    },
+    "15b · Postgres: INSERT cancelamento": {
+      "main": [
+        [{ "node": "21 · Enviar Resposta WhatsApp", "type": "main", "index": 0 }]
+      ]
+    },
+    "16a · Postgres: UPSERT cliente": {
+      "main": [
+        [{ "node": "18 · Notificar Dona", "type": "main", "index": 0 }]
+      ]
+    },
+    "17a · Postgres: INSERT interesse": {
+      "main": [
+        [{ "node": "17b · Montar Notif. Agendamento", "type": "main", "index": 0 }]
+      ]
+    },
+    "17b · Montar Notif. Agendamento": {
+      "main": [
+        [{ "node": "18 · Notificar Dona", "type": "main", "index": 0 }]
+      ]
+    },
+    "18 · Notificar Dona": {
+      "main": [
+        [{ "node": "21 · Enviar Resposta WhatsApp", "type": "main", "index": 0 }]
+      ]
+    },
+    "19 · Set Human Takeover Redis": {
+      "main": [
+        [{ "node": "18 · Notificar Dona", "type": "main", "index": 0 }]
+      ]
+    },
+    "20 · Incrementar Fallback Count": {
+      "main": [
+        [{ "node": "21 · Enviar Resposta WhatsApp", "type": "main", "index": 0 }]
+      ]
+    },
+    "21 · Enviar Resposta WhatsApp": {
+      "main": [
+        [{ "node": "22 · Update Redis Session", "type": "main", "index": 0 }]
+      ]
+    },
+    "22 · Update Redis Session": {
+      "main": [
+        [{ "node": "23 · Log Conversa (Postgres)", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromAList"
+  },
+  "staticData": null,
+  "tags": ["pilates", "whatsapp", "bot"],
+  "pinData": {}
+}

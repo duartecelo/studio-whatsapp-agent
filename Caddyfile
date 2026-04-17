@@ -1,0 +1,33 @@
+# Caddyfile — HTTPS automático via Let's Encrypt
+# Substitua os domínios pelos seus antes de subir em produção.
+# O Caddy renova os certificados automaticamente.
+
+# Evolution API
+evo.seu-dominio.com {
+    reverse_proxy evolution_api:8080
+    encode gzip
+    log {
+        output file /var/log/caddy/evo.log
+    }
+}
+
+# n8n
+n8n.seu-dominio.com {
+    reverse_proxy n8n:5678
+    encode gzip
+    log {
+        output file /var/log/caddy/n8n.log
+    }
+}
+
+# MinIO (console de administração)
+minio.seu-dominio.com {
+    reverse_proxy minio:9001
+    encode gzip
+}
+
+# MinIO (API S3 — para acesso aos arquivos)
+files.seu-dominio.com {
+    reverse_proxy minio:9000
+    encode gzip
+}
